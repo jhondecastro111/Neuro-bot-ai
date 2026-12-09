@@ -9,8 +9,12 @@ object Config {
     // open the game right after START
     const val AUTO_LAUNCH = true
 
-    // AI brain (Anthropic API). Change the model here if you want cheaper/faster/smarter.
+    // AI brain. The key you paste decides which one is used:
+    //   key starting with "sk-ant"  -> Claude (MODEL)
+    //   any other key               -> Gemini (GEMINI_MODEL)
     const val MODEL = "claude-sonnet-5-5"
+    const val GEMINI_MODEL = "gemini-3.8-flash"
+    const val GEMINI_THINKING = "low"  // low | medium | high (low = faster)
     const val MAX_STEPS = 200          // safety cap per AI run
     const val IMG_MAX = 1024           // longest side of the screenshot sent to the AI
     const val STEP_DELAY_MS = 1200L    // pause between steps

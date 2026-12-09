@@ -109,7 +109,7 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
 
-        keyField = field("3  Anthropic API key (sk-ant-...)", Prefs.apiKey(this), true)
+        keyField = field("3  API key (Gemini or sk-ant-...)", Prefs.apiKey(this), true)
         goalField = field("Goal for the AI", Prefs.goal(this), false)
         root.addView(keyField)
         root.addView(goalField)

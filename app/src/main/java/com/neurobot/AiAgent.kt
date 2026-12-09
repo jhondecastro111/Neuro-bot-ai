@@ -178,25 +178,100 @@ class AiAgent(
         return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun ask(key: String, goal: String, b64: String, w: Int, h: Int, recent: List<String>): String {
-        val system =
-            "You are the brain of a bot playing Clash of Clans on an Android phone. " +
-                "You see one screenshot and answer with exactly ONE action as a JSON object, nothing else.\n" +
-                "Actions:\n" +
-                "{\"action\":\"tap\",\"x\":int,\"y\":int,\"why\":\"short reason\"}\n" +
-                "{\"action\":\"swipe\",\"x1\":int,\"y1\":int,\"x2\":int,\"y2\":int,\"why\":\"...\"}\n" +
-                "{\"action\":\"wait\",\"ms\":1500,\"why\":\"...\"}\n" +
-                "{\"action\":\"done\",\"why\":\"...\"}\n" +
-                "Coordinates are pixels in the screenshot you receive (top-left is 0,0). " +
-                "Tap the center of the target. If a loading screen or animation is showing, use wait. " +
-                "Never press buy/shop/gem/real-money buttons and never confirm purchases. " +
-                "If the game is not on screen or the goal is finished, use done."
+    private fun systemPrompt(): String =
+        "You are the brain of a bot playing Clash of Clans on an Android phone. " +
+            "You see one screenshot and answer with exactly ONE action as a JSON object, nothing else.\n" +
+            "Actions:\n" +
+            "{\"action\":\"tap\",\"x\":int,\"y\":int,\"why\":\"short reason\"}\n" +
+            "{\"action\":\"swipe\",\"x1\":int,\"y1\":int,\"x2\":int,\"y2\":int,\"why\":\"...\"}\n" +
+            "{\"action\":\"wait\",\"ms\":1500,\"why\":\"...\"}\n" +
+            "{\"action\":\"done\",\"why\":\"...\"}\n" +
+            "Coordinates are pixels in the screenshot you receive (top-left is 0,0). " +
+            "Tap the center of the target. If a loading screen or animation is showing, use wait. " +
+            "Never press buy/shop/gem/real-money buttons and never confirm purchases. " +
+            "If the game is not on screen or the goal is finished, use done."
 
-        val text = "Screenshot size: ${w}x${h} px.\nGoal: $goal\n" +
+    private fun userText(goal: String, w: Int, h: Int, recent: List<String>): String =
+        "Screenshot size: ${w}x${h} px.\nGoal: $goal\n" +
             "Your recent actions (oldest first): " +
             (if (recent.isEmpty()) "none" else recent.joinToString(" | ")) +
             "\nIf the same action is not changing the screen, try something different.\nReply with ONE JSON action."
 
+    /** sk-ant... keys go to Claude, any other key goes to Gemini. */
+    private fun ask(key: String, goal: String, b64: String, w: Int, h: Int, recent: List<String>): String {
+        val text = userText(goal, w, h, recent)
+        return if (key.startsWith("sk-ant")) askClaude(key, text, b64) else askGemini(key, text, b64)
+    }
+
+    private fun post(url: String, headers: Map<String, String>, body: JSONObject): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15000
+            conn.readTimeout = 60000
+            conn.doOutput = true
+            conn.setRequestProperty("content-type", "application/json")
+            for ((k, v) in headers) conn.setRequestProperty(k, v)
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resp = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                val hint = when (code) {
+                    400 -> "bad request/key"
+                    401, 403 -> "bad API key"
+                    404 -> "model not found"
+                    429 -> "rate limited"
+                    else -> ""
+                }
+                throw RuntimeException("HTTP $code $hint".trim())
+            }
+            return resp
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun askGemini(key: String, text: String, b64: String): String {
+        val parts = JSONArray()
+            .put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject().put("mimeType", "image/jpeg").put("data", b64)
+                )
+            )
+            .put(JSONObject().put("text", text))
+        val body = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt())))
+            )
+            .put(
+                "contents",
+                JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("maxOutputTokens", 4096)
+                    .put("responseMimeType", "application/json")
+                    .put("thinkingConfig", JSONObject().put("thinkingLevel", Config.GEMINI_THINKING))
+            )
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/" +
+            Config.GEMINI_MODEL + ":generateContent"
+        val resp = post(url, mapOf("x-goog-api-key" to key), body)
+
+        val cands = JSONObject(resp).optJSONArray("candidates")
+        if (cands == null || cands.length() == 0) throw RuntimeException("empty AI reply")
+        val ps = cands.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
+            ?: throw RuntimeException("blocked AI reply")
+        val sb = StringBuilder()
+        for (i in 0 until ps.length()) sb.append(ps.getJSONObject(i).optString("text"))
+        return sb.toString()
+    }
+
+    private fun askClaude(key: String, text: String, b64: String): String {
         val image = JSONObject()
             .put("type", "image")
             .put(
@@ -212,44 +287,23 @@ class AiAgent(
         val body = JSONObject()
             .put("model", Config.MODEL)
             .put("max_tokens", 300)
-            .put("system", system)
+            .put("system", systemPrompt())
             .put(
                 "messages",
                 JSONArray().put(JSONObject().put("role", "user").put("content", content))
             )
-
-        val conn = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
-        try {
-            conn.requestMethod = "POST"
-            conn.connectTimeout = 15000
-            conn.readTimeout = 60000
-            conn.doOutput = true
-            conn.setRequestProperty("content-type", "application/json")
-            conn.setRequestProperty("x-api-key", key)
-            conn.setRequestProperty("anthropic-version", "2023-06-01")
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val resp = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) {
-                val hint = when (code) {
-                    401 -> "bad API key"
-                    429 -> "rate limited"
-                    else -> ""
-                }
-                throw RuntimeException("HTTP $code $hint".trim())
-            }
-            val arr = JSONObject(resp).getJSONArray("content")
-            val sb = StringBuilder()
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                if (o.optString("type") == "text") sb.append(o.optString("text"))
-            }
-            return sb.toString()
-        } finally {
-            conn.disconnect()
+        val resp = post(
+            "https://api.anthropic.com/v1/messages",
+            mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"),
+            body
+        )
+        val arr = JSONObject(resp).getJSONArray("content")
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("type") == "text") sb.append(o.optString("text"))
         }
+        return sb.toString()
     }
 
     private fun parse(s: String): JSONObject? {
